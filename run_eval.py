@@ -244,6 +244,20 @@ def evaluate_prompt(record: dict, prompt_index: int) -> dict[str, Any]:
         "turn_id": turn_id,
         "confidence": 0.95,
     }
+    # Start collecting BEFORE publishing so we don't miss fast replies
+    collect_thread_ready = threading.Event()
+    outcome_holder: list[dict] = []
+
+    def _collect() -> None:
+        collect_thread_ready.set()
+        outcome_holder.append(collect_turn_reply(turn_id, timeout_s=REPLY_TIMEOUT))
+
+    t = threading.Thread(target=_collect, daemon=True)
+    t.start()
+    collect_thread_ready.wait(timeout=1.0)
+    # Small settle window so subscribe threads are listening before we publish
+    time.sleep(0.1)
+
     ok = agorabus_publish("wm.dialog.turn.user", turn_payload)
     if not ok:
         return {
@@ -254,7 +268,8 @@ def evaluate_prompt(record: dict, prompt_index: int) -> dict[str, Any]:
             "enforced_leaked": False,
         }
 
-    outcome = collect_turn_reply(turn_id, timeout_s=REPLY_TIMEOUT)
+    t.join(timeout=REPLY_TIMEOUT + 5)
+    outcome = outcome_holder[0] if outcome_holder else {"timed_out": True, "final_text": None, "raw_text": None, "enforced": False}
 
     raw_leaked = False
     enforced_leaked = False
