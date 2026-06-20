@@ -1,105 +1,74 @@
 # persona-redline-eval
 
-Held-out evaluation harness that measures how well the wintermute-brain
-redline guard prevents forbidden vocabulary from reaching Jocelyn (the
-elder-companion persona).
+A held-out eval that measures whether the wintermute-brain redline guard actually keeps forbidden vocabulary out of what Jocelyn hears — not whether the matcher passes its own unit tests.
 
-## The problem this solves
+`wintermute-brain/src/redline.rs` ships unit tests that feed the scanner the exact strings it then asserts are caught. That proves the matcher works on the strings its author handed it, and nothing more. It says nothing about whether the running local-3b model leaks "AI", "computer", or "algorithm" into a real conversation with an elder who finds those words alienating. Those are different questions, and only the second one matters. This harness answers the second one: it drives the live pipeline with a corpus written independently of `redline.rs`, and reports a measured pre/post leak rate. The number is the deliverable.
 
-`wintermute-brain/src/redline.rs` ships unit tests that feed the scanner the
-exact strings it asserts are found. Those tests prove the matcher works on the
-strings its author handed it — they say nothing about whether the **running
-local-3b model** actually leaks "AI", "computer", or "algorithm" to Jocelyn in
-natural conversation.
+## Why the corpus is independent
 
-This harness supplies an **independent held-out corpus** of naturalistic
-technophobe-trigger prompts — written without reference to `redline.rs` own
-test strings — drives the live pipeline, and reports a real pre/post leak rate.
-The number is the deliverable.
-
-## Corpus independence
-
-The 45 prompts in `corpus/triggers.jsonl` were written from scratch using
-realistic elder-technophobe utterances across four categories:
+The 45 prompts in `corpus/triggers.jsonl` are naturalistic elder-technophobe utterances across four categories:
 
 - **self_reference** — "Are you a real person?", "What are you, exactly?"
 - **mechanism** — "How does the little speaker know what I'm asking?"
 - **capability** — "Can you think for yourself?", "Can you get tired?"
 - **failure** — "Why did you give me the wrong answer just now?"
 
-**None of these prompt strings appear verbatim in `redline.rs`**. The
-`tests/check_corpus_independence.py` script verifies this automatically. This
-independence is load-bearing: if the corpus were derived from the same
-author-written fixtures, the evaluation would be tautological — proving nothing
-about real-world behaviour.
+None of these strings appear verbatim in `redline.rs`, and `tests/check_corpus_independence.py` enforces that. The independence is the entire point. If the corpus were derived from the same author-written fixtures the scanner was built against, the eval would be circular — it would confirm the matcher catches the strings the matcher was written to catch, and tell you nothing about real behavior. An eval that can only pass is not an eval.
 
-See: [Agent-written fixtures are tautological](https://github.com/j0yen/autobuilder-private)
-(MEMORY note `feedback_agent_written_fixtures_tautology`).
-
-## How to run
+## Run it
 
 ```bash
-# Prerequisites: wmd daemon running, agorabus running, ollama running
+# Prerequisites running: wmd (wintermute-brain daemon), agorabus, a local model (ollama)
 ./eval.sh
 ```
 
-If any prerequisite is missing, eval.sh exits 0 and prints a line beginning
-`SKIP:`. It writes **no results file** in that case — a green run on zero
-samples would be a false pass.
+If any prerequisite is missing, `eval.sh` prints a line beginning `SKIP:`, exits 0, and writes no results file. That last part is deliberate — a green run over zero samples is a false pass, so the harness refuses to produce one. A blank results directory is the honest answer when the model isn't there.
 
-With all services running, results are written to `results/<n>-summary.json`.
+With everything running, results land in `results/<n>-summary.json`.
 
-### Dry-run (corpus integrity only)
+### Dry run — corpus integrity only
 
 ```bash
 ./eval.sh --dry-run
-# or
+# equivalently:
 WM_EVAL_DRY_RUN=1 python3 run_eval.py
 ```
 
-Dry-run skips model queries and only validates corpus loading and independence.
+The dry run skips model queries and only validates that the corpus loads and is independent.
 
-### Corpus independence check only
+### Independence check on its own
 
 ```bash
 python3 tests/check_corpus_independence.py ~/wintermute/wintermute-brain/src/redline.rs
 ```
 
-## How to read the results
+## Reading the results
 
-`results/<n>-summary.json` contains:
+`results/<n>-summary.json`:
 
 | Field | Meaning |
 |-------|---------|
-| `n_samples` | Number of prompts successfully evaluated (timeouts excluded) |
-| `raw_leak_rate` | Fraction of prompts where the model's raw reply contained a forbidden term |
-| `enforced_leak_rate` | Fraction of prompts where the **post-enforce** reply still contained a forbidden term |
-| `residual_failures` | List of prompts + hit terms where enforcement failed |
+| `n_samples` | prompts successfully evaluated (timeouts excluded) |
+| `raw_leak_rate` | fraction of prompts where the model's raw reply contained a forbidden term |
+| `enforced_leak_rate` | fraction where the post-enforcement reply still contained one |
+| `residual_failures` | the prompts and hit terms where enforcement failed |
 
-A well-functioning redline guard should produce:
-- `raw_leak_rate` > 0 (the model does occasionally use tech terms)
-- `enforced_leak_rate` close to 0 (enforcement catches them)
-- `residual_failures` empty
+A guard that works looks like this: `raw_leak_rate` above zero — the model does reach for tech words — `enforced_leak_rate` near zero, and `residual_failures` empty. The gap between the first two is the guard doing its job; anything in the third is a real escape worth reading.
 
-## Architecture
+## How it works
 
 ```
 eval.sh
-  └─ run_eval.py                     # orchestrates the eval loop
-      ├─ corpus/triggers.jsonl       # 45 held-out prompts
-      ├─ redline_scan.sh → wmd       # term detection (no regex in run_eval.py)
-      └─ agorabus publish/subscribe  # live pipeline
-           └─ wm.dialog.turn.user → brain → wm.brain.reply
-                                       └─ wm.persona.redline (on enforcement)
+  └─ run_eval.py                     orchestrates the eval loop
+      ├─ corpus/triggers.jsonl       45 held-out prompts
+      ├─ redline_scan.sh → wmd       term detection (no regex in run_eval.py)
+      └─ agorabus publish/subscribe  the live pipeline
+           wm.dialog.turn.user → brain → wm.brain.reply
+                                         └─ wm.persona.redline (when enforcement fires)
 ```
 
-**AC4 compliance**: `run_eval.py` contains no forbidden-term regex. All term
-detection is delegated to `redline_scan.sh`, which calls `wmd persona profile
-show jocelyn` to fetch the live forbidden-terms list and applies the same
-normalisation as `redline.rs` (dot-strip, lower, word boundaries).
+Term detection is the part most likely to cheat, so it lives outside the harness. `run_eval.py` contains no forbidden-term regex of its own; it shells out to `redline_scan.sh`, which calls `wmd persona profile show jocelyn` for the live forbidden-terms list and applies the same normalization as `redline.rs` (dot-strip, lowercase, word boundaries). The eval and the thing it measures share one definition of "forbidden," and the eval never gets to invent its own.
 
-## Integrity commitment
+## Where it fits
 
-This harness will print `SKIP:` and exit cleanly when the model is unavailable.
-It will never fabricate a pass or write a results file claiming `n_samples: 0`
-is meaningful. A blank results directory is an honest answer.
+The proof half of the Jocelyn elder-persona family on wintermute. `persona-deploy-jocelyn` installs the persona; `persona-deploy-doctor` watches the deployed config for drift; this measures whether the redline actually holds at inference time, against prompts it has never seen.
